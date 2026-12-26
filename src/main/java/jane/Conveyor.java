@@ -23,10 +23,7 @@ import java.util.function.Consumer;
  * the real one only when the copy says the ring is full (or empty).</li>
  * <li>The "I am about to park" flags are written only on the slow path, so a
  * busy channel never calls {@code unpark}.</li>
- * <li>A blocked thread spins, then yields, and only then parks.</li>
- * <li>Cursors are published with release writes. The price is that a wake-up
- * can rarely be missed; a timed park limits that delay to about the first
- * timeout (50 &micro;s plus operating system timer slack).</li>
+ * <li>How a blocked thread waits is chosen with a {@link WaitStrategy}.</li>
  * <li>{@link #drain(Consumer, int)} consumes a batch with one cursor
  * update.</li>
  * </ul>
@@ -59,12 +56,6 @@ public final class Conveyor<T> extends ConveyorConsumerPad
     private static final int MIN_CAPACITY = 2;
     private static final int MAX_CAPACITY = 1 << 29;
 
-    /** Busy-spin iterations before a blocked thread starts yielding. */
-    private static final int SPINS = 256;
-
-    /** Yields after spinning, before a blocked thread parks. */
-    private static final int YIELDS = 64;
-
     /**
      * First and longest timed park. The first bounds the delay if a wake-up is
      * missed; the timeout then doubles so that an idle thread costs little.
@@ -91,15 +82,41 @@ public final class Conveyor<T> extends ConveyorConsumerPad
 
     private final Object[] buffer;
     private final int mask;
+    private final WaitStrategy strategy;
 
     private volatile boolean consumerWaiting;
     private volatile boolean producerWaiting;
     private volatile boolean closed;
 
-    /** Creates a conveyor with {@link #DEFAULT_CAPACITY} slots. */
+    /**
+     * Creates a conveyor with {@link #DEFAULT_CAPACITY} slots and the {@link
+     * WaitStrategy#BALANCED} strategy.
+     */
     public Conveyor()
     {
-        this(DEFAULT_CAPACITY);
+        this(DEFAULT_CAPACITY, WaitStrategy.BALANCED);
+    }
+
+    /**
+     * Creates a conveyor with the {@link WaitStrategy#BALANCED} strategy.
+     *
+     * @param requestedCapacity
+     *            see {@link #Conveyor(int, WaitStrategy)}
+     */
+    public Conveyor(int requestedCapacity)
+    {
+        this(requestedCapacity, WaitStrategy.BALANCED);
+    }
+
+    /**
+     * Creates a conveyor with {@link #DEFAULT_CAPACITY} slots.
+     *
+     * @param strategy
+     *            how blocked threads wait
+     */
+    public Conveyor(WaitStrategy strategy)
+    {
+        this(DEFAULT_CAPACITY, strategy);
     }
 
     /**
@@ -108,10 +125,14 @@ public final class Conveyor<T> extends ConveyorConsumerPad
      *
      * @param requestedCapacity
      *            desired minimum capacity; must be positive
+     * @param strategy
+     *            how blocked threads wait
      * @throws IllegalArgumentException
      *             if the capacity is not positive or is above 2^29
+     * @throws NullPointerException
+     *             if {@code strategy} is {@code null}
      */
-    public Conveyor(int requestedCapacity)
+    public Conveyor(int requestedCapacity, WaitStrategy strategy)
     {
         if (requestedCapacity < 1 || requestedCapacity > MAX_CAPACITY)
         {
@@ -120,6 +141,13 @@ public final class Conveyor<T> extends ConveyorConsumerPad
         int size = Math.max(MIN_CAPACITY, Integer.highestOneBit(requestedCapacity - 1) << 1);
         this.buffer = new Object[size];
         this.mask = size - 1;
+        this.strategy = Objects.requireNonNull(strategy, "strategy");
+    }
+
+    /** @return the wait strategy of this conveyor */
+    public WaitStrategy waitStrategy()
+    {
+        return strategy;
     }
 
     /**
@@ -304,7 +332,7 @@ public final class Conveyor<T> extends ConveyorConsumerPad
     @Override
     public String toString()
     {
-        return "Conveyor[size=" + size() + ", capacity=" + capacity() + ", closed=" + closed + "]";
+        return "Conveyor[size=" + size() + ", capacity=" + capacity() + ", strategy=" + strategy + ", closed=" + closed + "]";
     }
 
     private void ensureOpen()
@@ -318,11 +346,17 @@ public final class Conveyor<T> extends ConveyorConsumerPad
     private void publish(long p, T item)
     {
         buffer[(int) p & mask] = item;
-        // A release write is enough to publish the slot and is much cheaper
-        // than a volatile write. It can be reordered with the read below, so
-        // a consumer that is just going to sleep may be missed; its timed
-        // park covers that case (see awaitMessage).
-        PRODUCED.setRelease(this, p + 1);
+        if (strategy.reliableSignal)
+        {
+            // Must not be reordered with the read of consumerWaiting below.
+            PRODUCED.setVolatile(this, p + 1);
+        }
+        else
+        {
+            // Cheaper, but a consumer that is just going to sleep may be
+            // missed. A timed park, or not parking at all, covers that.
+            PRODUCED.setRelease(this, p + 1);
+        }
         if (consumerWaiting)
         {
             LockSupport.unpark(consumerThread);
@@ -341,11 +375,30 @@ public final class Conveyor<T> extends ConveyorConsumerPad
 
     private void release(long newConsumed)
     {
-        CONSUMED.setRelease(this, newConsumed);
+        if (strategy.reliableSignal)
+        {
+            CONSUMED.setVolatile(this, newConsumed);
+        }
+        else
+        {
+            CONSUMED.setRelease(this, newConsumed);
+        }
         if (producerWaiting)
         {
             LockSupport.unpark(producerThread);
         }
+    }
+
+    /** Parks once and returns the timeout to use next time. */
+    private long park(long nanos)
+    {
+        if (strategy.reliableSignal)
+        {
+            LockSupport.park(this);
+            return nanos;
+        }
+        LockSupport.parkNanos(this, nanos);
+        return Math.min(nanos * 2, MAX_PARK_NANOS);
     }
 
     private void awaitSpace(long p)
@@ -364,12 +417,12 @@ public final class Conveyor<T> extends ConveyorConsumerPad
                 {
                     return;
                 }
-                if (attempts < SPINS)
+                if (attempts < strategy.spins)
                 {
                     attempts++;
                     Thread.onSpinWait();
                 }
-                else if (attempts < SPINS + YIELDS)
+                else if (attempts < strategy.spins + strategy.yields)
                 {
                     attempts++;
                     Thread.yield();
@@ -381,8 +434,7 @@ public final class Conveyor<T> extends ConveyorConsumerPad
                 }
                 else
                 {
-                    LockSupport.parkNanos(this, parkNanos);
-                    parkNanos = Math.min(parkNanos * 2, MAX_PARK_NANOS);
+                    parkNanos = park(parkNanos);
                     // Parking returns at once while interrupted, so clear the
                     // status here and restore it on the way out.
                     interrupted |= Thread.interrupted();
@@ -421,24 +473,26 @@ public final class Conveyor<T> extends ConveyorConsumerPad
                 {
                     throw new NoSuchElementException("conveyor is closed and empty");
                 }
-                if (attempts < SPINS)
+                if (attempts < strategy.spins)
                 {
                     attempts++;
                     Thread.onSpinWait();
                 }
-                else if (attempts < SPINS + YIELDS)
+                else if (attempts < strategy.spins + strategy.yields)
                 {
                     attempts++;
                     Thread.yield();
                 }
                 else if (!consumerWaiting)
                 {
+                    // Announce, then go round once more to re-check.
                     consumerWaiting = true;
                 }
                 else
                 {
-                    LockSupport.parkNanos(this, parkNanos);
-                    parkNanos = Math.min(parkNanos * 2, MAX_PARK_NANOS);
+                    parkNanos = park(parkNanos);
+                    // Parking returns at once while interrupted, so clear the
+                    // status here and restore it on the way out.
                     interrupted |= Thread.interrupted();
                 }
             }

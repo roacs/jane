@@ -2,17 +2,21 @@ package jane.bench;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 
 import jane.Conveyor;
+import jane.WaitStrategy;
 
 /**
- * Measures the throughput of {@link Conveyor} on the current hardware.
+ * Measures the throughput of {@link Conveyor} on the current hardware, under
+ * each {@link WaitStrategy}.
  *
  * <p>
  * The application runs four scenario families, each over several rounds
  * (best-of wins, since a benchmark should report what the hardware can
- * achieve, not what it occasionally fails to):
+ * achieve, not what it occasionally fails to). Every scenario is run once per
+ * strategy, and the results are listed together so they can be compared:
  *
  * <ul>
  * <li><b>point-to-point</b>: one producer thread {@code put}s {@code count}
@@ -22,8 +26,10 @@ import jane.Conveyor;
  * <li><b>reused payload</b>: the same pre-allocated payload object is handed
  * producer&rarr;consumer forever, so no payload allocation happens at all
  * and the numbers reflect pure hand-off cost through the lock-free cursors.</li>
- * <li><b>ping-pong</b>: one-way hand-off latency, measured as round-trip
- * time between a producer and a consumer parked against each other.</li>
+ * <li><b>ping-pong</b>: hand-off latency, measured as the round-trip time of
+ * one message bounced between two threads. The number of round trips is
+ * capped at {@link #MAX_ROUND_TRIPS}, because each one may involve parking
+ * and waking a thread.</li>
  * <li><b>pipeline</b>: a chain of {@code stages} module threads joined by
  * conveyors, each forwarding every message unchanged, measured end-to-end
  * to show how throughput degrades (or does not) as hops are added.</li>
@@ -39,6 +45,12 @@ import jane.Conveyor;
  * </pre>
  *
  * <p>
+ * The program arguments are {@code [count [rounds [strategies]]]}, where
+ * {@code strategies} is a comma-separated list such as {@code
+ * balanced,low_cpu}. All strategies are run if it is omitted. CPU use is not
+ * measured.
+ *
+ * <p>
  * Every round is integrity-checked: the consumer must observe exactly the
  * number of messages that were produced, so a throughput figure can never be
  * reported for a run that silently lost messages.
@@ -50,6 +62,12 @@ public final class ThroughputBenchmark
 
     /** Default number of timed rounds per scenario; the best round wins. */
     public static final int DEFAULT_ROUNDS = 3;
+
+    /** Upper limit on round trips per ping-pong round. */
+    public static final long MAX_ROUND_TRIPS = 200_000L;
+
+    /** Messages per strategy in the untimed warm-up. */
+    private static final long WARMUP_COUNT = 1_000_000L;
 
     /** Ring-buffer capacities swept by the point-to-point scenario. */
     private static final int[] CAPACITIES =
@@ -71,24 +89,46 @@ public final class ThroughputBenchmark
     {
         long count = args.length > 0 ? Long.parseLong(args[0]) : DEFAULT_COUNT;
         int rounds = args.length > 1 ? Integer.parseInt(args[1]) : DEFAULT_ROUNDS;
+        List<WaitStrategy> strategies = args.length > 2 ? parseStrategies(args[2]) : List.of(WaitStrategy.values());
 
         printEnvironment();
-        System.out.printf("count=%,d messages per round, rounds=%d (best round wins)%n%n", count, rounds);
+        System.out.printf("count=%,d messages per round, rounds=%d (best round wins), strategies=%s%n", count, rounds, strategies);
 
-        List<Row> rows = new ArrayList<>();
+        // Exercise every strategy before timing any of them, so that the one
+        // listed first is not measured on colder code than the rest.
+        for (WaitStrategy strategy : strategies)
+        {
+            runPointToPointRound(Math.min(count, WARMUP_COUNT), Conveyor.DEFAULT_CAPACITY, strategy);
+            runPingPongRound(Math.min(count, WARMUP_COUNT / 20), strategy);
+        }
+
+        System.out.printf("%n%-24s %-22s %-16s %10s %10s %16s %11s%n", "scenario", "parameters", "strategy", "messages", "best time", "msg/s", "per msg");
 
         for (int capacity : CAPACITIES)
         {
-            rows.add(pointToPoint(count, capacity, rounds));
+            for (WaitStrategy strategy : strategies)
+            {
+                System.out.println(pointToPoint(count, capacity, rounds, strategy));
+            }
         }
-        rows.add(reusedPayloadHandOff(count, Conveyor.DEFAULT_CAPACITY, rounds));
-        rows.add(pingPong(count, rounds));
+        for (WaitStrategy strategy : strategies)
+        {
+            System.out.println(reusedPayloadHandOff(count, Conveyor.DEFAULT_CAPACITY, rounds, strategy));
+        }
+        for (WaitStrategy strategy : strategies)
+        {
+            System.out.println(pingPong(count, rounds, strategy));
+        }
         for (int depth : PIPELINE_DEPTHS)
         {
-            rows.add(pipeline(count, depth, Conveyor.DEFAULT_CAPACITY, rounds));
+            for (WaitStrategy strategy : strategies)
+            {
+                System.out.println(pipeline(count, depth, Conveyor.DEFAULT_CAPACITY, rounds, strategy));
+            }
         }
 
-        printTable(rows);
+        System.out.println();
+        System.out.println("\"per msg\" = nanoseconds of wall time per message (for ping-pong, per round trip).");
     }
 
     /**
@@ -102,13 +142,15 @@ public final class ThroughputBenchmark
      *            by the conveyor)
      * @param rounds
      *            number of timed rounds; the fastest wins
+     * @param strategy
+     *            wait strategy of the conveyor
      * @return the measurement summary
      * @throws InterruptedException
      *             if the measuring thread is interrupted
      */
-    public static Row pointToPoint(long count, int capacity, int rounds) throws InterruptedException
+    public static Row pointToPoint(long count, int capacity, int rounds, WaitStrategy strategy) throws InterruptedException
     {
-        return measure("point-to-point", "capacity=" + formatCapacity(capacity), count, rounds, () -> runPointToPointRound(count, capacity));
+        return measure("point-to-point", "capacity=" + formatCapacity(capacity), strategy, count, rounds, () -> runPointToPointRound(count, capacity, strategy));
     }
 
     /**
@@ -123,32 +165,36 @@ public final class ThroughputBenchmark
      *            requested ring-buffer capacity
      * @param rounds
      *            number of timed rounds; the fastest wins
+     * @param strategy
+     *            wait strategy of the conveyor
      * @return the measurement summary
      * @throws InterruptedException
      *             if the measuring thread is interrupted
      */
-    public static Row reusedPayloadHandOff(long count, int capacity, int rounds) throws InterruptedException
+    public static Row reusedPayloadHandOff(long count, int capacity, int rounds, WaitStrategy strategy) throws InterruptedException
     {
-        return measure("reused-payload hand-off", "capacity=" + formatCapacity(capacity), count, rounds, () -> runReusedPayloadRound(count, capacity));
+        return measure("reused-payload hand-off", "capacity=" + formatCapacity(capacity), strategy, count, rounds, () -> runReusedPayloadRound(count, capacity, strategy));
     }
 
     /**
-     * Measures one-way hand-off latency as an average round-trip time: a
-     * producer puts a timestamped message, a consumer echoes it straight
-     * back.
+     * Measures hand-off latency as an average round-trip time: a producer puts
+     * a message and a consumer echoes it straight back.
      *
      * @param count
-     *            round trips per round
+     *            round trips per round, capped at {@link #MAX_ROUND_TRIPS}
      * @param rounds
      *            number of timed rounds; the fastest wins
+     * @param strategy
+     *            wait strategy of both conveyors
      * @return the measurement summary; {@code messages} is the number of
      *         round trips
      * @throws InterruptedException
      *             if the measuring thread is interrupted
      */
-    public static Row pingPong(long count, int rounds) throws InterruptedException
+    public static Row pingPong(long count, int rounds, WaitStrategy strategy) throws InterruptedException
     {
-        return measure("ping-pong latency", "capacity=" + formatCapacity(Conveyor.DEFAULT_CAPACITY), count, rounds, () -> runPingPongRound(count));
+        long trips = Math.min(count, MAX_ROUND_TRIPS);
+        return measure("ping-pong round trip", "capacity=" + formatCapacity(Conveyor.DEFAULT_CAPACITY), strategy, trips, rounds, () -> runPingPongRound(trips, strategy));
     }
 
     /**
@@ -163,13 +209,15 @@ public final class ThroughputBenchmark
      *            requested capacity of every conveyor in the chain
      * @param rounds
      *            number of timed rounds; the fastest wins
+     * @param strategy
+     *            wait strategy of every conveyor in the chain
      * @return the measurement summary
      * @throws InterruptedException
      *             if the measuring thread is interrupted
      */
-    public static Row pipeline(long count, int stages, int capacity, int rounds) throws InterruptedException
+    public static Row pipeline(long count, int stages, int capacity, int rounds, WaitStrategy strategy) throws InterruptedException
     {
-        return measure("pipeline", "stages=" + stages + ", capacity=" + formatCapacity(capacity), count, rounds, () -> runPipelineRound(count, stages, capacity));
+        return measure("pipeline", "stages=" + stages + ", cap=" + formatCapacity(capacity), strategy, count, rounds, () -> runPipelineRound(count, stages, capacity, strategy));
     }
 
     // ------------------------------------------------------------------
@@ -177,9 +225,9 @@ public final class ThroughputBenchmark
     // verified round.
     // ------------------------------------------------------------------
 
-    private static long runPointToPointRound(long count, int capacity) throws InterruptedException
+    private static long runPointToPointRound(long count, int capacity, WaitStrategy strategy) throws InterruptedException
     {
-        Conveyor<Long> conveyor = new Conveyor<>(capacity);
+        Conveyor<Long> conveyor = new Conveyor<>(capacity, strategy);
         AtomicLong received = new AtomicLong();
 
         Thread producer = new Thread(() ->
@@ -206,9 +254,9 @@ public final class ThroughputBenchmark
         return elapsedNanos;
     }
 
-    private static long runReusedPayloadRound(long count, int capacity) throws InterruptedException
+    private static long runReusedPayloadRound(long count, int capacity, WaitStrategy strategy) throws InterruptedException
     {
-        Conveyor<Object> conveyor = new Conveyor<>(capacity);
+        Conveyor<Object> conveyor = new Conveyor<>(capacity, strategy);
         final Object[] payload = new Object[1];
         payload[0] = new byte[64]; // ownership is handed off, so one shared object is safe
         AtomicLong received = new AtomicLong();
@@ -237,10 +285,10 @@ public final class ThroughputBenchmark
         return elapsedNanos;
     }
 
-    private static long runPingPongRound(long count) throws InterruptedException
+    private static long runPingPongRound(long count, WaitStrategy strategy) throws InterruptedException
     {
-        Conveyor<Long> up = new Conveyor<>();
-        Conveyor<Long> down = new Conveyor<>();
+        Conveyor<Long> up = new Conveyor<>(strategy);
+        Conveyor<Long> down = new Conveyor<>(strategy);
         AtomicLong roundTrips = new AtomicLong();
 
         Thread pinger = new Thread(() ->
@@ -248,7 +296,7 @@ public final class ThroughputBenchmark
             long n = 0;
             while (n < count)
             {
-                up.put(System.nanoTime());
+                up.put(n);
                 down.take();
                 n++;
             }
@@ -270,14 +318,14 @@ public final class ThroughputBenchmark
         return elapsedNanos;
     }
 
-    private static long runPipelineRound(long count, int stages, int capacity) throws InterruptedException
+    private static long runPipelineRound(long count, int stages, int capacity, WaitStrategy strategy) throws InterruptedException
     {
         // stages stage-threads joined by stages conveyors; every stage is an
         // identity module that simply forwards what it receives.
         List<Conveyor<Object>> chain = new ArrayList<>();
         for (int i = 0; i < stages; i++)
         {
-            chain.add(new Conveyor<>(capacity));
+            chain.add(new Conveyor<>(capacity, strategy));
         }
 
         List<Thread> modules = new ArrayList<>();
@@ -336,6 +384,16 @@ public final class ThroughputBenchmark
     // Helpers
     // ------------------------------------------------------------------
 
+    private static List<WaitStrategy> parseStrategies(String list)
+    {
+        List<WaitStrategy> strategies = new ArrayList<>();
+        for (String name : list.split(","))
+        {
+            strategies.add(WaitStrategy.valueOf(name.trim().toUpperCase(Locale.ROOT)));
+        }
+        return strategies;
+    }
+
     /**
      * Runs the two threads concurrently, timing from first start to last
      * join.
@@ -350,14 +408,14 @@ public final class ThroughputBenchmark
         return System.nanoTime() - start;
     }
 
-    private static Row measure(String scenario, String parameters, long count, int rounds, Round body) throws InterruptedException
+    private static Row measure(String scenario, String parameters, WaitStrategy strategy, long count, int rounds, Round body) throws InterruptedException
     {
         long bestNanos = Long.MAX_VALUE;
         for (int round = 0; round < rounds; round++)
         {
             bestNanos = Math.min(bestNanos, body.run());
         }
-        return new Row(scenario, parameters, count, bestNanos);
+        return new Row(scenario, parameters, strategy, count, bestNanos);
     }
 
     private static void assertEquals(long expected, long actual, String what)
@@ -376,17 +434,6 @@ public final class ThroughputBenchmark
         System.out.println("os:       " + System.getProperty("os.name") + " " + System.getProperty("os.arch"));
         System.out.println("cpus:     " + runtime.availableProcessors());
         System.out.println("heap max: " + (runtime.maxMemory() / (1024 * 1024)) + " MiB");
-    }
-
-    private static void printTable(List<Row> rows)
-    {
-        System.out.printf("%n%-22s %-34s %12s %12s %18s %12s%n", "scenario", "parameters", "messages", "best time", "throughput", "per msg");
-        for (Row row : rows)
-        {
-            System.out.println(row);
-        }
-        System.out.println();
-        System.out.println("throughput = messages per second; \"per msg\" = nanoseconds of wall time per message (not per-message latency).");
     }
 
     private static String formatCapacity(int capacity)
@@ -409,12 +456,14 @@ public final class ThroughputBenchmark
      *            scenario name
      * @param parameters
      *            scenario parameters
+     * @param strategy
+     *            wait strategy used
      * @param messages
      *            messages moved in the best round
      * @param elapsedNanos
      *            wall time of the best round
      */
-    public record Row(String scenario, String parameters, long messages, long elapsedNanos)
+    public record Row(String scenario, String parameters, WaitStrategy strategy, long messages, long elapsedNanos)
     {
         @Override
         public String toString()
@@ -422,7 +471,7 @@ public final class ThroughputBenchmark
             double seconds = elapsedNanos / 1_000_000_000.0;
             double throughput = messages / seconds;
             double nanosPerMessage = (double) elapsedNanos / messages;
-            return String.format("%-22s %-34s %12d %8.3f s %,18.0f msg/s %9.1f ns", scenario, parameters, messages, seconds, throughput, nanosPerMessage);
+            return String.format("%-24s %-22s %-16s %10d %8.3f s %,16.0f %8.1f ns", scenario, parameters, strategy, messages, seconds, throughput, nanosPerMessage);
         }
     }
 
