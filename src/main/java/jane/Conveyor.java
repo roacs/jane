@@ -1,258 +1,183 @@
 package jane;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.Consumer;
 
 /**
- * A lock-free, bounded, single-producer / single-consumer message channel.
+ * A bounded, single-producer / single-consumer message channel.
  *
  * <p>
  * One thread {@linkplain #put(Object) produces} messages and another thread
- * {@linkplain #take() consumes} them. The channel is designed for
- * high-throughput, low-latency inter-thread messaging:
+ * {@linkplain #take() consumes} them, strictly in order. No locks are used.
  *
+ * <p>
+ * How it stays fast:
  * <ul>
- * <li>No locks are ever acquired. The producer owns a monotonically
- * increasing cursor, the consumer owns a second one, and each only ever
- * reads the other's cursor with a volatile read. Publishing a message is a
- * single volatile write.</li>
- * <li>Back-pressure is provided by the bounded capacity: {@link #put(Object)}
- * blocks (spins briefly, then parks) when the channel is full so a fast
- * producer cannot overrun a slow consumer.</li>
- * <li>Messages are delivered strictly in the order they were produced.</li>
+ * <li>Producer state, consumer state and shared read-mostly state live on
+ * separate cache lines.</li>
+ * <li>Each side keeps a private copy of the other side's cursor and re-reads
+ * the real one only when the copy says the ring is full (or empty).</li>
+ * <li>The "I am about to park" flags are written only on the slow path, so a
+ * busy channel never calls {@code unpark}.</li>
+ * <li>A blocked thread spins, then yields, and only then parks.</li>
+ * <li>Cursors are published with release writes. The price is that a wake-up
+ * can rarely be missed; a timed park limits that delay to about the first
+ * timeout (50 &micro;s plus operating system timer slack).</li>
+ * <li>{@link #drain(Consumer, int)} consumes a batch with one cursor
+ * update.</li>
  * </ul>
  *
  * <p>
- * The element type is unconstrained; use {@code Conveyor<Object>} when the
- * payloads vary. {@code null} is not accepted as a message. To signal
- * termination of a pipeline stage, pass a sentinel object (an application-level
- * POISON constant) instead.
+ * Concurrency contract: at most one thread at a time on the producing side
+ * ({@code put}, {@code tryPut}) and one on the consuming side ({@code take},
+ * {@code tryTake}, {@code drain}). This applies to the non-blocking methods
+ * too. Breaking it loses or duplicates messages.
  *
  * <p>
- * Concurrency contract: exactly one producer thread and one consumer thread.
- * Violating the contract (two producers, or two concurrent consumers, using
- * the blocking API) will corrupt the channel. The non-blocking {@link
- * #tryPut(Object)} / {@link #tryTake()} methods are safe to call from any
- * thread but offer no throughput guarantees when used concurrently with the
- * blocking API.
+ * {@code null} is not a valid message. {@link #put(Object)} and {@link
+ * #take()} do not respond to interruption; the interrupt status is preserved
+ * and is set again when they return.
  *
  * <p>
- * After {@link #close()}, remaining messages can be drained with {@link
- * #take()} / {@link #tryTake()}; {@link #take()} throws {@link
- * NoSuchElementException} once the channel is closed and empty.
+ * Closing: call {@link #close()} from the producer thread after its last
+ * {@code put} to guarantee that every message is delivered. A {@code put}
+ * that races with a {@code close} from another thread may succeed after the
+ * consumer has already seen the channel as closed and empty.
  *
  * @param <T>
  *            the type of messages carried by this conveyor
  */
-public final class Conveyor<T>
+public final class Conveyor<T> extends ConveyorConsumerPad
 {
-    /**
-     * Default capacity, used when none is requested.
-     */
+    /** Default capacity, used when none is requested. */
     public static final int DEFAULT_CAPACITY = 1024;
 
     private static final int MIN_CAPACITY = 2;
     private static final int MAX_CAPACITY = 1 << 29;
 
-    /**
-     * Number of spin iterations before a blocked thread parks. Chosen so that
-     * hand-off between a hot producer and consumer stays in-cache (spin) while
-     * a genuinely idle thread parks instead of burning CPU.
-     */
-    private static final int SPIN_THRESHOLD = 64;
+    /** Busy-spin iterations before a blocked thread starts yielding. */
+    private static final int SPINS = 256;
+
+    /** Yields after spinning, before a blocked thread parks. */
+    private static final int YIELDS = 64;
 
     /**
-     * A cursor with manual cache-line padding so that the producer's cursor and
-     * the consumer's cursor do not share a cache line (false sharing).
+     * First and longest timed park. The first bounds the delay if a wake-up is
+     * missed; the timeout then doubles so that an idle thread costs little.
      */
-    private static final class Cursor
+    private static final long MIN_PARK_NANOS = 50_000L;
+    private static final long MAX_PARK_NANOS = 10_000_000L;
+
+    private static final VarHandle PRODUCED;
+    private static final VarHandle CONSUMED;
+
+    static
     {
-        volatile long value;
-        long p1;
-        long p2;
-        long p3;
-        long p4;
-        long p5;
-        long p6;
-        long p7;
-        long p8;
+        try
+        {
+            MethodHandles.Lookup lookup = MethodHandles.lookup();
+            PRODUCED = lookup.findVarHandle(ConveyorProducerFields.class, "produced", long.class);
+            CONSUMED = lookup.findVarHandle(ConveyorConsumerFields.class, "consumed", long.class);
+        }
+        catch (ReflectiveOperationException e)
+        {
+            throw new ExceptionInInitializerError(e);
+        }
     }
 
     private final Object[] buffer;
     private final int mask;
-    private final int capacity;
 
-    /**
-     * Written only by the single producer thread, read by the consumer.
-     */
-    private final Cursor producerCursor = new Cursor();
-
-    /**
-     * Written only by the single consumer thread, read by the producer.
-     */
-    private final Cursor consumerCursor = new Cursor();
-
-    /**
-     * True while the consumer thread may be parked waiting for a message.
-     * Both sides participate in this Dekker-style handshake (write the flag,
-     * then re-check the condition) so no wake-up is ever lost.
-     */
     private volatile boolean consumerWaiting;
-
-    /**
-     * True while the producer thread may be parked waiting for free space.
-     */
     private volatile boolean producerWaiting;
-
-    private volatile Thread consumerThread;
-    private volatile Thread producerThread;
-
     private volatile boolean closed;
 
-    /**
-     * Creates a conveyor with {@link #DEFAULT_CAPACITY} slots.
-     */
+    /** Creates a conveyor with {@link #DEFAULT_CAPACITY} slots. */
     public Conveyor()
     {
         this(DEFAULT_CAPACITY);
     }
 
     /**
-     * Creates a conveyor with at least the requested number of slots. The
-     * actual capacity is rounded up to the next power of two.
+     * Creates a conveyor with at least the requested number of slots, rounded
+     * up to a power of two.
      *
      * @param requestedCapacity
      *            desired minimum capacity; must be positive
      * @throws IllegalArgumentException
-     *             if the requested capacity is not positive, or would exceed
-     *             {@value #MAX_CAPACITY} slots after rounding
+     *             if the capacity is not positive or is above 2^29
      */
     public Conveyor(int requestedCapacity)
     {
-        if (requestedCapacity < 1)
+        if (requestedCapacity < 1 || requestedCapacity > MAX_CAPACITY)
         {
-            throw new IllegalArgumentException("capacity must be positive: " + requestedCapacity);
+            throw new IllegalArgumentException("capacity out of range: " + requestedCapacity);
         }
-        int powerOfTwo = Integer.highestOneBit(requestedCapacity - 1) << 1;
-        if (powerOfTwo < MIN_CAPACITY)
-        {
-            powerOfTwo = MIN_CAPACITY;
-        }
-        if (powerOfTwo > MAX_CAPACITY)
-        {
-            throw new IllegalArgumentException("capacity too large: " + requestedCapacity);
-        }
-        this.capacity = powerOfTwo;
-        this.mask = powerOfTwo - 1;
-        this.buffer = new Object[powerOfTwo];
+        int size = Math.max(MIN_CAPACITY, Integer.highestOneBit(requestedCapacity - 1) << 1);
+        this.buffer = new Object[size];
+        this.mask = size - 1;
     }
 
     /**
-     * Publishes a message to the consumer.
-     *
-     * <p>
-     * Blocks while the channel is full (back-pressure), spinning briefly and
-     * then parking. This is the method a producer thread should use in a
-     * pipeline stage.
+     * Publishes a message, blocking while the channel is full.
      *
      * @param item
      *            the message; must not be {@code null}
-     * @throws NullPointerException
-     *             if {@code item} is {@code null}. Use an application-level
-     *             sentinel object to signal end-of-stream.
-     * @throws IllegalStateException
-     *             if the conveyor has been closed
-     */
-    public void put(T item)
-    {
-        Objects.requireNonNull(item, "null messages are not allowed; use a sentinel object to signal termination");
-        Thread current = Thread.currentThread();
-        if (producerThread != current)
-        {
-            producerThread = current;
-        }
-        producerWaiting = true;
-        try
-        {
-            int spins = 0;
-            for (;;)
-            {
-                if (closed)
-                {
-                    throw new IllegalStateException("conveyor is closed");
-                }
-                long produced = producerCursor.value;
-                long consumed = consumerCursor.value;
-                if (produced - consumed < capacity)
-                {
-                    // Reserve the slot (only this thread advances producerCursor),
-                    // fill it, then publish by advancing the volatile cursor. The
-                    // volatile write publishes the buffer contents to the consumer.
-                    buffer[(int) (produced & mask)] = item;
-                    producerCursor.value = produced + 1;
-                    if (consumerWaiting)
-                    {
-                        LockSupport.unpark(consumerThread);
-                    }
-                    return;
-                }
-                if (++spins > SPIN_THRESHOLD)
-                {
-                    LockSupport.park(this);
-                }
-                else
-                {
-                    Thread.onSpinWait();
-                }
-            }
-        }
-        finally
-        {
-            producerWaiting = false;
-        }
-    }
-
-    /**
-     * Publishes a message to the consumer without blocking.
-     *
-     * @param item
-     *            the message; must not be {@code null}
-     * @return {@code true} if the message was published, {@code false} if the
-     *         channel was full
      * @throws NullPointerException
      *             if {@code item} is {@code null}
      * @throws IllegalStateException
-     *             if the conveyor has been closed
+     *             if the conveyor is closed
+     */
+    public void put(T item)
+    {
+        Objects.requireNonNull(item, "null messages are not allowed");
+        ensureOpen();
+        long p = (long) PRODUCED.get(this);
+        if (p - cachedConsumed > mask)
+        {
+            cachedConsumed = consumed;
+            if (p - cachedConsumed > mask)
+            {
+                awaitSpace(p);
+            }
+        }
+        publish(p, item);
+    }
+
+    /**
+     * Publishes a message without blocking.
+     *
+     * @param item
+     *            the message; must not be {@code null}
+     * @return {@code false} if the channel was full
+     * @throws NullPointerException
+     *             if {@code item} is {@code null}
+     * @throws IllegalStateException
+     *             if the conveyor is closed
      */
     public boolean tryPut(T item)
     {
-        Objects.requireNonNull(item, "null messages are not allowed; use a sentinel object to signal termination");
-        if (closed)
+        Objects.requireNonNull(item, "null messages are not allowed");
+        ensureOpen();
+        long p = (long) PRODUCED.get(this);
+        if (p - cachedConsumed > mask)
         {
-            throw new IllegalStateException("conveyor is closed");
+            cachedConsumed = consumed;
+            if (p - cachedConsumed > mask)
+            {
+                return false;
+            }
         }
-        long produced = producerCursor.value;
-        long consumed = consumerCursor.value;
-        if (produced - consumed >= capacity)
-        {
-            return false;
-        }
-        buffer[(int) (produced & mask)] = item;
-        producerCursor.value = produced + 1;
-        if (consumerWaiting)
-        {
-            LockSupport.unpark(consumerThread);
-        }
+        publish(p, item);
         return true;
     }
 
     /**
      * Removes and returns the next message, blocking until one is available.
-     *
-     * <p>
-     * Messages are returned in the exact order they were produced. This is the
-     * method a consumer thread (e.g. a pipeline module) should use.
      *
      * @return the next message
      * @throws NoSuchElementException
@@ -260,49 +185,16 @@ public final class Conveyor<T>
      */
     public T take()
     {
-        Thread current = Thread.currentThread();
-        if (consumerThread != current)
+        long c = (long) CONSUMED.get(this);
+        if (c >= cachedProduced)
         {
-            consumerThread = current;
-        }
-        consumerWaiting = true;
-        try
-        {
-            int spins = 0;
-            for (;;)
+            cachedProduced = produced;
+            if (c >= cachedProduced)
             {
-                long consumed = consumerCursor.value;
-                long produced = producerCursor.value;
-                if (consumed != produced)
-                {
-                    int index = (int) (consumed & mask);
-                    T item = cast(buffer[index]);
-                    buffer[index] = null; // help the GC
-                    consumerCursor.value = consumed + 1;
-                    if (producerWaiting)
-                    {
-                        LockSupport.unpark(producerThread);
-                    }
-                    return item;
-                }
-                if (closed)
-                {
-                    throw new NoSuchElementException("conveyor is closed and empty");
-                }
-                if (++spins > SPIN_THRESHOLD)
-                {
-                    LockSupport.park(this);
-                }
-                else
-                {
-                    Thread.onSpinWait();
-                }
+                awaitMessage(c);
             }
         }
-        finally
-        {
-            consumerWaiting = false;
-        }
+        return remove(c);
     }
 
     /**
@@ -312,100 +204,285 @@ public final class Conveyor<T>
      */
     public T tryTake()
     {
-        long consumed = consumerCursor.value;
-        long produced = producerCursor.value;
-        if (consumed == produced)
+        long c = (long) CONSUMED.get(this);
+        if (c >= cachedProduced)
         {
-            return null;
+            cachedProduced = produced;
+            if (c >= cachedProduced)
+            {
+                return null;
+            }
         }
-        int index = (int) (consumed & mask);
-        T item = cast(buffer[index]);
-        buffer[index] = null; // help the GC
-        consumerCursor.value = consumed + 1;
-        if (producerWaiting)
-        {
-            LockSupport.unpark(producerThread);
-        }
-        return item;
+        return remove(c);
     }
 
     /**
-     * Closes the conveyor. A thread blocked in {@link #put(Object)} is woken
-     * and subsequent {@code put} calls throw {@link IllegalStateException}; a
-     * consumer drains any remaining messages via {@link #take()} / {@link
-     * #tryTake()}, after which {@link #take()} throws {@link
-     * NoSuchElementException}.
+     * Passes up to {@code limit} already-available messages (possibly not all
+     * of them) to {@code action},
+     * then frees their slots with a single cursor update. Does not block.
      *
      * <p>
-     * Closing is idempotent.
+     * If {@code action} throws, the message it was given counts as consumed.
+     * {@code action} must not call consuming methods on this conveyor.
+     *
+     * @param action
+     *            receives each message in order
+     * @param limit
+     *            maximum number of messages to process
+     * @return the number of messages processed; 0 if none were available
      */
+    @SuppressWarnings("unchecked")
+    public int drain(Consumer<? super T> action, int limit)
+    {
+        Objects.requireNonNull(action);
+        long start = (long) CONSUMED.get(this);
+        if (start >= cachedProduced)
+        {
+            cachedProduced = produced;
+        }
+        long end = start + Math.max(0, Math.min(limit, cachedProduced - start));
+        long c = start;
+        try
+        {
+            while (c < end)
+            {
+                int index = (int) c & mask;
+                T item = (T) buffer[index];
+                buffer[index] = null;
+                c++;
+                action.accept(item);
+            }
+        }
+        finally
+        {
+            if (c != start)
+            {
+                release(c);
+            }
+        }
+        return (int) (c - start);
+    }
+
+    /** Closes the conveyor and wakes any blocked thread. Idempotent. */
     public void close()
     {
         closed = true;
-        if (consumerWaiting)
-        {
-            LockSupport.unpark(consumerThread);
-        }
-        if (producerWaiting)
-        {
-            LockSupport.unpark(producerThread);
-        }
+        LockSupport.unpark(consumerThread);
+        LockSupport.unpark(producerThread);
     }
 
-    /**
-     * Returns whether the conveyor has been closed.
-     *
-     * @return {@code true} if {@link #close()} has been called
-     */
+    /** @return {@code true} if {@link #close()} has been called */
     public boolean isClosed()
     {
         return closed;
     }
 
-    /**
-     * Returns whether the conveyor is empty.
-     *
-     * @return {@code true} if no messages are buffered
-     */
+    /** @return {@code true} if no messages are buffered */
     public boolean isEmpty()
     {
-        return consumerCursor.value == producerCursor.value;
+        return size() == 0;
     }
 
     /**
-     * Returns the number of messages currently buffered. With the documented
-     * single-producer / single-consumer usage this is exact at any point
-     * between operations.
-     *
-     * @return the number of messages currently buffered
+     * @return the number of buffered messages; a snapshot, which may be stale
+     *         by the time the caller uses it
      */
     public int size()
     {
-        long produced = producerCursor.value;
-        long consumed = consumerCursor.value;
-        long size = produced - consumed;
-        return size > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) size;
+        // Read consumed first so that the difference can never be negative.
+        long c = consumed;
+        long p = produced;
+        return (int) Math.min(p - c, buffer.length);
     }
 
-    /**
-     * Returns the actual capacity of the conveyor (always a power of two).
-     *
-     * @return the number of slots in the ring buffer
-     */
+    /** @return the number of slots (always a power of two) */
     public int capacity()
     {
-        return capacity;
-    }
-
-    @SuppressWarnings("unchecked")
-    private static <T> T cast(Object value)
-    {
-        return (T) value;
+        return buffer.length;
     }
 
     @Override
     public String toString()
     {
-        return "Conveyor[size=" + size() + ", capacity=" + capacity + ", closed=" + closed + "]";
+        return "Conveyor[size=" + size() + ", capacity=" + capacity() + ", closed=" + closed + "]";
     }
+
+    private void ensureOpen()
+    {
+        if (closed)
+        {
+            throw new IllegalStateException("conveyor is closed");
+        }
+    }
+
+    private void publish(long p, T item)
+    {
+        buffer[(int) p & mask] = item;
+        // A release write is enough to publish the slot and is much cheaper
+        // than a volatile write. It can be reordered with the read below, so
+        // a consumer that is just going to sleep may be missed; its timed
+        // park covers that case (see awaitMessage).
+        PRODUCED.setRelease(this, p + 1);
+        if (consumerWaiting)
+        {
+            LockSupport.unpark(consumerThread);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private T remove(long c)
+    {
+        int index = (int) c & mask;
+        T item = (T) buffer[index];
+        buffer[index] = null;
+        release(c + 1);
+        return item;
+    }
+
+    private void release(long newConsumed)
+    {
+        CONSUMED.setRelease(this, newConsumed);
+        if (producerWaiting)
+        {
+            LockSupport.unpark(producerThread);
+        }
+    }
+
+    private void awaitSpace(long p)
+    {
+        producerThread = Thread.currentThread();
+        boolean interrupted = false;
+        int attempts = 0;
+        long parkNanos = MIN_PARK_NANOS;
+        try
+        {
+            while (true)
+            {
+                ensureOpen();
+                cachedConsumed = consumed;
+                if (p - cachedConsumed <= mask)
+                {
+                    return;
+                }
+                if (attempts < SPINS)
+                {
+                    attempts++;
+                    Thread.onSpinWait();
+                }
+                else if (attempts < SPINS + YIELDS)
+                {
+                    attempts++;
+                    Thread.yield();
+                }
+                else if (!producerWaiting)
+                {
+                    // Announce, then go round once more to re-check.
+                    producerWaiting = true;
+                }
+                else
+                {
+                    LockSupport.parkNanos(this, parkNanos);
+                    parkNanos = Math.min(parkNanos * 2, MAX_PARK_NANOS);
+                    // Parking returns at once while interrupted, so clear the
+                    // status here and restore it on the way out.
+                    interrupted |= Thread.interrupted();
+                }
+            }
+        }
+        finally
+        {
+            producerWaiting = false;
+            if (interrupted)
+            {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void awaitMessage(long c)
+    {
+        consumerThread = Thread.currentThread();
+        boolean interrupted = false;
+        int attempts = 0;
+        long parkNanos = MIN_PARK_NANOS;
+        try
+        {
+            while (true)
+            {
+                // Read closed BEFORE the cursor. The other order can miss a
+                // message published just before close().
+                boolean wasClosed = closed;
+                cachedProduced = produced;
+                if (c < cachedProduced)
+                {
+                    return;
+                }
+                if (wasClosed)
+                {
+                    throw new NoSuchElementException("conveyor is closed and empty");
+                }
+                if (attempts < SPINS)
+                {
+                    attempts++;
+                    Thread.onSpinWait();
+                }
+                else if (attempts < SPINS + YIELDS)
+                {
+                    attempts++;
+                    Thread.yield();
+                }
+                else if (!consumerWaiting)
+                {
+                    consumerWaiting = true;
+                }
+                else
+                {
+                    LockSupport.parkNanos(this, parkNanos);
+                    parkNanos = Math.min(parkNanos * 2, MAX_PARK_NANOS);
+                    interrupted |= Thread.interrupted();
+                }
+            }
+        }
+        finally
+        {
+            consumerWaiting = false;
+            if (interrupted)
+            {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+}
+
+// Padding is done through a class hierarchy because the JVM may reorder fields
+// within one class, but keeps superclass fields ahead of subclass fields.
+// 128 bytes per gap also covers adjacent-line prefetching.
+
+abstract class ConveyorPad
+{
+    long p00, p01, p02, p03, p04, p05, p06, p07, p08, p09, p10, p11, p12, p13, p14, p15;
+}
+
+abstract class ConveyorProducerFields extends ConveyorPad
+{
+    volatile long produced;
+    long cachedConsumed;
+    volatile Thread producerThread;
+}
+
+abstract class ConveyorProducerPad extends ConveyorProducerFields
+{
+    long q00, q01, q02, q03, q04, q05, q06, q07, q08, q09, q10, q11, q12, q13, q14, q15;
+}
+
+abstract class ConveyorConsumerFields extends ConveyorProducerPad
+{
+    volatile long consumed;
+    long cachedProduced;
+    volatile Thread consumerThread;
+}
+
+abstract class ConveyorConsumerPad extends ConveyorConsumerFields
+{
+    long r00, r01, r02, r03, r04, r05, r06, r07, r08, r09, r10, r11, r12, r13, r14, r15;
 }
